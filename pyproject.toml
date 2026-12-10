@@ -1,8 +1,9 @@
 [project]
 name = "comfyui-ephemeralpeek"
-description = "Peek at any node output without adding preview nodes — Alt+click an output socket for an instant floating preview (cache-aware, zero graph clutter)"
-version = "0.1.0"
+description = "Peek at any node output without adding preview nodes: Alt+click an output socket for an instant floating preview (cache-aware, zero graph clutter)"
+version = "0.1.1"
 license = { file = "LICENSE" }
+dependencies = []
 
 [project.urls]
 Repository = "https://github.com/jeremieLouvaert/ComfyUI-EphemeralPeek"

@@ -26,8 +26,9 @@ import { api } from "../../scripts/api.js";
 
 const PEEK_ID = "akurate_peek";
 const SETTING_ID = "AKURATE.EphemeralPeek.Modifier";
-const HIT_RADIUS = 14; // canvas units around a socket dot
+const HIT_RADIUS = 14; // screen-space pixels around a socket dot (scaled by 1 / ds.scale)
 const SWALLOW_MS = 500; // gesture-swallow window after we intercept a pointerdown
+const MAX_EARLY_EVENTS = 200; // bound buffered ws events while /prompt POST is in flight
 const GESTURE_EVENTS = ["pointerup", "click", "mouseup", "mousedown"];
 
 // Flip to true only while diagnosing -- the product ships quiet.
@@ -80,19 +81,41 @@ function pickPreviewNode(slotType, sourceId, slot) {
 
 function resolveNodeTitle(id) {
   if (id == null) return null;
-  const graph = app.graph;
+  const graph = app.canvas?.graph || app.graph;
   if (!graph) return null;
-  if (typeof graph.getNodeById === "function") {
-    const n = graph.getNodeById(id) ?? graph.getNodeById(String(id));
-    if (n) return n.title || n.type;
+  const rawId = String(id);
+  const candidates = rawId.includes(":") ? [rawId, rawId.split(":").pop()] : [rawId];
+  for (const cand of candidates) {
+    if (typeof graph.getNodeById === "function") {
+      const n = graph.getNodeById(cand) ?? graph.getNodeById(Number(cand));
+      if (n) return n.title || n.type;
+    }
+    const found = (graph._nodes ?? []).find((n) => String(n.id) === cand);
+    if (found) return found.title || found.type;
   }
-  const found = (graph._nodes ?? []).find((n) => String(n.id) === String(id));
-  return found?.title || found?.type || null;
+  return null;
+}
+
+function resolvePromptKey(fullDict, node) {
+  const rawId = String(node.id);
+  if (fullDict[rawId]) return rawId;
+
+  // Inside a subgraph, graphToPrompt prefixes node IDs with parent container IDs (e.g. "12:34").
+  const suffix = `:${rawId}`;
+  const matches = Object.keys(fullDict).filter((k) => k.endsWith(suffix));
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    const byType = matches.filter((k) => fullDict[k]?.class_type === node.type);
+    if (byType.length === 1) return byType[0];
+    if (byType.length > 1) return byType[0];
+    return matches[0];
+  }
+  return null;
 }
 
 function imageUrl(im) {
   return api.apiURL(
-    `/view?filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder ?? "")}&type=${im.type}&preview=webp;90`
+    `/view?filename=${encodeURIComponent(im.filename)}&subfolder=${encodeURIComponent(im.subfolder ?? "")}&type=${encodeURIComponent(im.type || "temp")}&preview=webp;90`
   );
 }
 
@@ -103,8 +126,10 @@ function isCurrent(p) {
 }
 
 function positionOverlay(box, clientX, clientY) {
-  box.style.left = Math.min(clientX + 12, window.innerWidth - 360) + "px";
-  box.style.top = Math.min(clientY + 12, window.innerHeight - 340) + "px";
+  const left = Math.max(8, Math.min(clientX + 12, window.innerWidth - 360));
+  const top = Math.max(8, Math.min(clientY + 12, window.innerHeight - 340));
+  box.style.left = left + "px";
+  box.style.top = top + "px";
 }
 
 function dismiss() {
@@ -265,6 +290,7 @@ async function peek(node, slot, e) {
     promptId: null,
     early: [],
     cached: false,
+    done: false,
     images: null,
     imgIndex: 0,
     dismissed: false,
@@ -275,8 +301,7 @@ async function peek(node, slot, e) {
   setStatus(p, "peeking…");
   log("peek start", p.sourceId, p.type, `slot ${slot}`);
 
-  const inj = pickPreviewNode(slotType, p.sourceId, slot);
-  if (!inj) { renderGated(p); return; }
+  if (!pickPreviewNode(slotType, p.sourceId, slot)) { renderGated(p); return; }
 
   let graphResult;
   try {
@@ -289,11 +314,14 @@ async function peek(node, slot, e) {
   if (p.seq !== currentPeek?.seq) return; // superseded while awaiting
 
   const fullDict = structuredClone(graphResult.output);
-  if (!fullDict[p.sourceId]) {
+  const promptKey = resolvePromptKey(fullDict, node);
+  if (!promptKey) {
     setError(p, "Source node is muted, bypassed, or missing from the serialized graph.");
     return;
   }
-  const promptDict = pruneToAncestors(fullDict, p.sourceId);
+  p.sourceId = promptKey;
+  const inj = pickPreviewNode(slotType, promptKey, slot);
+  const promptDict = pruneToAncestors(fullDict, promptKey);
   promptDict[PEEK_ID] = inj;
   log(`pruned prompt: ${Object.keys(promptDict).length - 1} ancestor node(s) of ${Object.keys(fullDict).length} total`);
 
@@ -369,28 +397,43 @@ async function peek(node, slot, e) {
 
 const HANDLERS = {
   execution_cached(p, d) {
+    if (p.done) return;
     const nodes = d.nodes ?? [];
     p.cached = nodes.includes(p.sourceId);
     setStatus(p, p.cached ? "cached, fetching…" : "computing…");
     log("execution_cached", nodes, "sourceCached=", p.cached);
   },
   executing(p, d) {
+    if (p.done) return;
     const nodeId = d?.node;
-    if (nodeId == null) return; // queue-idle signal, not relevant to us
+    if (nodeId == null) {
+      // Prompt finished for p.promptId without emitting `executed` for PEEK_ID.
+      p.done = true;
+      setError(p, "Peek completed without producing preview output.");
+      return;
+    }
     if (String(nodeId) === PEEK_ID) { setStatus(p, "finishing…"); return; }
     const title = resolveNodeTitle(d.display_node ?? nodeId) ?? String(nodeId);
     setStatus(p, `computing ancestors… (${title})`);
   },
   executed(p, d) {
     if (d?.node !== PEEK_ID) return;
+    p.done = true;
     const ms = Math.round(performance.now() - p.t0);
     log("executed", PEEK_ID, `${ms}ms`);
     renderExecuted(p, d.output, ms);
   },
+  execution_success(p, _d) {
+    if (p.done) return;
+    p.done = true;
+    setError(p, "Peek completed without producing preview output.");
+  },
   execution_error(p, d) {
+    p.done = true;
     setError(p, d?.exception_message || "Execution failed.");
   },
   execution_interrupted(p, _d) {
+    p.done = true;
     setError(p, "Interrupted.");
   },
 };
@@ -398,7 +441,11 @@ const HANDLERS = {
 function routePeekEvent(type, detail) {
   const p = currentPeek;
   if (!p || p.dismissed) return;
-  if (!p.promptId) { p.early.push([type, detail]); return; }
+  if (!p.promptId) {
+    if (p.early.length >= MAX_EARLY_EVENTS) p.early.shift();
+    p.early.push([type, detail]);
+    return;
+  }
   if (detail?.prompt_id !== p.promptId) return;
   HANDLERS[type]?.(p, detail);
 }
@@ -424,13 +471,12 @@ app.registerExtension({
     });
     modifierSetting = app.ui.settings.getSettingValue(SETTING_ID, "Alt");
 
-    const canvasEl = app.canvas?.canvas;
-    if (!canvasEl) { console.warn("[EphemeralPeek] no canvas element; extension inert"); return; }
+    const getCanvasEl = () => app.canvas?.canvas;
 
     // LiteGraph binds its own pointer handlers at canvas construction, so a
     // prototype wrap installed here never runs (verified during the spike).
-    // A window-capture listener, filtered to events targeting the canvas
-    // element, fires before LiteGraph's own bubble-phase handlers instead.
+    // A window-capture listener, filtered to events targeting the current
+    // canvas element, fires before LiteGraph's own bubble-phase handlers instead.
     let swallowUntil = 0;
 
     // Suppress the up-side of our intercepted gesture (pointerup/click/
@@ -439,9 +485,11 @@ app.registerExtension({
     // can stopImmediatePropagation() first on the same physical click.
     for (const evName of GESTURE_EVENTS) {
       window.addEventListener(evName, (ev) => {
-        if (ev.target === canvasEl && performance.now() < swallowUntil) {
+        const canvasEl = getCanvasEl();
+        if (canvasEl && ev.target === canvasEl && performance.now() < swallowUntil) {
           ev.preventDefault();
           ev.stopImmediatePropagation();
+          if (evName === "click") swallowUntil = 0;
           log(`swallowed ${evName} @window-capture (clone suppression)`);
         }
       }, { capture: true });
@@ -449,7 +497,12 @@ app.registerExtension({
 
     window.addEventListener("pointerdown", (e) => {
       try {
-        if (e.target !== canvasEl) return;
+        // Any new pointerdown begins a fresh gesture, so never swallow its
+        // follow-up mousedown/click (keeps click-away dismiss immediate).
+        swallowUntil = 0;
+
+        const canvasEl = getCanvasEl();
+        if (!canvasEl || e.target !== canvasEl) return;
         if (!modifierMatches(e)) return;
 
         // never fire while the user is typing in a widget/text field
@@ -457,26 +510,32 @@ app.registerExtension({
         if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)) return;
 
         const cv = app.canvas;
+        if (!cv || !cv.ds) return;
+        const scale = cv.ds.scale || 1;
         const rect = canvasEl.getBoundingClientRect();
         const relX = e.clientX - rect.left, relY = e.clientY - rect.top;
         let x, y;
-        if (cv.ds?.convertCanvasToOffset) {
+        if (cv.ds.convertCanvasToOffset) {
           [x, y] = cv.ds.convertCanvasToOffset([relX, relY]);
+        } else if (cv.ds.offset) {
+          x = relX / scale - cv.ds.offset[0];
+          y = relY / scale - cv.ds.offset[1];
         } else {
-          x = relX / cv.ds.scale - cv.ds.offset[0];
-          y = relY / cv.ds.scale - cv.ds.offset[1];
+          return;
         }
         const node = cv.graph?.getNodeOnPos?.(x, y, cv.visible_nodes);
         if (!node) return;
 
         // isOverNodeOutput/getSlotInPosition are NOT exposed on this frontend's
         // canvas instance (verified headlessly) -- hit-test by geometry against
-        // node.getConnectionPos, which IS reliable.
+        // node.getConnectionPos, which IS reliable. Scale radius inversely with
+        // zoom so screen-space hit targets stay consistent when zoomed out.
+        const hitRadius = Math.max(8, Math.min(40, HIT_RADIUS / scale));
         let slot = -1, best = Infinity;
         for (let i = 0; i < (node.outputs?.length ?? 0); i++) {
           const pos = node.getConnectionPos(false, i, [0, 0]);
           const d = Math.hypot(pos[0] - x, pos[1] - y);
-          if (d < HIT_RADIUS && d < best) { best = d; slot = i; }
+          if (d < hitRadius && d < best) { best = d; slot = i; }
         }
         if (slot === -1) return; // alt-click on node BODY -> let LiteGraph handle it (clone)
 
